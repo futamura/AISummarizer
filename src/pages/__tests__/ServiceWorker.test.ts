@@ -310,22 +310,40 @@ describe('ServiceWorker summarizing a page', () => {
  */
 describe('ServiceWorker injecting into an AI service tab', () => {
   let chromeMock: ChromeMock;
-  let db: { addArticle: jest.Mock };
 
   const AI_SERVICE_TAB = { id: 5, windowId: 1, url: 'https://chatgpt.com/?aismid=article-id' };
+  /* Another tab on the same URL, e.g. picked from the address bar's history */
+  const OTHER_AI_SERVICE_TAB = { ...AI_SERVICE_TAB, id: 6 };
 
   const injectionRequests = () => chromeMock.tabs.sendMessage.mock.calls.filter(([, message]: any[]) => message?.action === 'INJECT_ARTICLE');
+
+  /* Summarize the article page; the AI service opens in AI_SERVICE_TAB */
+  const summarize = async () => {
+    chromeMock.tabs.get.mockImplementation(() => Promise.resolve(ARTICLE_TAB) as any);
+    await sendToServiceWorker(chromeMock, { action: 'OPEN_AI_SERVICE', payload: { service: 'CHATGPT', tabId: ARTICLE_TAB.id, tabUrl: ARTICLE_TAB.url } });
+  };
+
+  const requestInjection = (tab: typeof AI_SERVICE_TAB) => sendToServiceWorker(chromeMock, { action: 'REQUEST_INJECTION' }, { tab });
+
+  /* Make the content script answer INJECT_ARTICLE with the given result */
+  const answerInjection = (success: boolean) => {
+    const answerOthers = chromeMock.tabs.sendMessage.getMockImplementation() as unknown as (tabId: number, message: unknown) => Promise<unknown>;
+    chromeMock.tabs.sendMessage.mockImplementation(((tabId: number, message: { action: string }) =>
+      message.action === 'INJECT_ARTICLE' ? Promise.resolve({ success }) : answerOthers(tabId, message)) as any);
+  };
 
   beforeEach(async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate'] });
     chromeMock = createChromeMock();
+    chromeMock.storage.local.get.mockImplementation(() => Promise.resolve({ 'free-ai-summarizer-settings': { state: { tabBehavior: 'NEW_TAB' } } }) as any);
+    chromeMock.tabs.create.mockImplementation(() => Promise.resolve(AI_SERVICE_TAB) as any);
     (globalThis as any).chrome = chromeMock;
     jest.resetModules();
 
     await import('@/pages/ServiceWorker');
     await flushPromises();
-    db = (await import('@/db')).db as any;
-    await db.addArticle({ url: ARTICLE_TAB.url, title: 'title', content: 'content' });
+    answerExtraction(chromeMock, { isSuccess: true });
+    answerInjection(true);
   });
 
   afterEach(() => {
@@ -334,7 +352,8 @@ describe('ServiceWorker injecting into an AI service tab', () => {
   });
 
   it('sends the stored article when the content script of the AI service tab asks for it', async () => {
-    await sendToServiceWorker(chromeMock, { action: 'REQUEST_INJECTION' }, { tab: AI_SERVICE_TAB });
+    await summarize();
+    await requestInjection(AI_SERVICE_TAB);
     expect(injectionRequests()).toHaveLength(1);
     expect(injectionRequests()[0]).toEqual([
       AI_SERVICE_TAB.id,
@@ -342,8 +361,56 @@ describe('ServiceWorker injecting into an AI service tab', () => {
     ]);
   });
 
+  it('sends the stored article when the AI service tab finishes loading', async () => {
+    await summarize();
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    expect(injectionRequests()).toHaveLength(1);
+  });
+
+  it('does not send the article again once it is injected', async () => {
+    await summarize();
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    await requestInjection(AI_SERVICE_TAB);
+    expect(injectionRequests()).toHaveLength(1);
+  });
+
+  it('sends the article again on the next load when the injection failed', async () => {
+    answerInjection(false);
+    await summarize();
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    answerInjection(true);
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    expect(injectionRequests()).toHaveLength(2);
+  });
+
+  it('does not send the article to another tab on the same URL', async () => {
+    await summarize();
+    await loadTab(chromeMock, OTHER_AI_SERVICE_TAB);
+    await requestInjection(OTHER_AI_SERVICE_TAB);
+    expect(injectionRequests()).toHaveLength(0);
+  });
+
+  /* storage.session starts empty after a browser restart, while the article stays in the database */
+  it('does not send a stored article to a tab the extension did not open', async () => {
+    await summarize();
+    chromeMock.storage.session = createSessionStorage();
+    await requestInjection(AI_SERVICE_TAB);
+    await loadTab(chromeMock, AI_SERVICE_TAB);
+    expect(injectionRequests()).toHaveLength(0);
+  });
+
+  it('sends the article to the summarized tab itself when the AI service opens in the current tab', async () => {
+    chromeMock.storage.local.get.mockImplementation(() => Promise.resolve({ 'free-ai-summarizer-settings': { state: { tabBehavior: 'CURRENT_TAB' } } }) as any);
+    await summarize();
+    await loadTab(chromeMock, { ...AI_SERVICE_TAB, id: ARTICLE_TAB.id });
+    expect(injectionRequests()).toHaveLength(1);
+  });
+
   it('does not send the article to a page that is not an AI service', async () => {
-    await sendToServiceWorker(chromeMock, { action: 'REQUEST_INJECTION' }, { tab: { ...ARTICLE_TAB, url: `${ARTICLE_TAB.url}?aismid=article-id` } });
+    await summarize();
+    await requestInjection({ ...AI_SERVICE_TAB, url: `${ARTICLE_TAB.url}?aismid=article-id` });
     expect(injectionRequests()).toHaveLength(0);
   });
 });
@@ -452,11 +519,18 @@ describe('ServiceWorker opening an AI service in a private tab', () => {
   });
 
   it('opens a private window where the windows API exists', async () => {
-    const windows = { getAll: jest.fn(() => Promise.resolve([])), create: jest.fn(() => Promise.resolve({})) };
+    const windows = { getAll: jest.fn(() => Promise.resolve([])), create: jest.fn(() => Promise.resolve({ tabs: [{ id: 7 }] })) };
     await startServiceWorker(windows);
     await openAIService();
     expect(windows.create).toHaveBeenCalledWith({ url: expect.stringContaining('chatgpt.com'), incognito: true });
     expect(chromeMock.tabs.create).not.toHaveBeenCalled();
+  });
+
+  it('lets only the tab of the new private window receive the article', async () => {
+    const windows = { getAll: jest.fn(() => Promise.resolve([])), create: jest.fn(() => Promise.resolve({ tabs: [{ id: 7 }] })) };
+    await startServiceWorker(windows);
+    await openAIService();
+    expect(await chromeMock.storage.session.get('pending-injection-7')).toEqual({ 'pending-injection-7': 'article-id' });
   });
 });
 
