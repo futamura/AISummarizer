@@ -29,6 +29,13 @@ interface PendingAIService {
 
 const getPendingAIServiceKey = (tabId: number): string => `pending-ai-service-${tabId}`;
 
+/*
+ * The article that openAIService opened a tab for, kept until the content script of that tab has injected it.
+ * Without it, any later load of the same aismid URL (address bar autocomplete, reload, back, another tab)
+ * would inject the article again, since it stays in the database
+ */
+const getPendingInjectionKey = (tabId: number): string => `pending-injection-${tabId}`;
+
 declare global {
   /* Test hook of development builds and of dist/prod-e2e, defined in ServiceWorker.initialize() */
   var __aiSummarizerE2E:
@@ -322,29 +329,39 @@ class ServiceWorker {
       const tabBehavior = settings[STORAGE_KEYS.SETTINGS]?.state?.tabBehavior ?? DEFAULT_SETTINGS.tabBehavior;
       const model = await useSettingsStore.getState().getModelFor(service);
       const summarizeUrl = getSummarizeUrl(service, articleId, model);
+      /* Only the tab opened here may receive the article (see executeInjection) */
+      const holdInjection = async (aiServiceTabId?: number) => {
+        if (aiServiceTabId === undefined) {
+          logger.warn('🧑‍🍳📃', '[ServiceWorker.ts]', '[openAIService]', 'The opened AI service tab has no id');
+          return;
+        }
+        await chrome.storage.session.set({ [getPendingInjectionKey(aiServiceTabId)]: articleId });
+      };
       switch (tabBehavior) {
         case TabBehavior.CURRENT_TAB:
+          /* Held before the navigation, since the tab id is already known */
+          await holdInjection(tabId);
           await chrome.tabs.update(tabId, { url: summarizeUrl });
           break;
 
         case TabBehavior.NEW_TAB:
-          await chrome.tabs.create({ url: summarizeUrl });
+          await holdInjection((await chrome.tabs.create({ url: summarizeUrl })).id);
           break;
 
         case TabBehavior.NEW_PRIVATE_TAB:
           /* Firefox for Android has no windows API, so the summary opens in an ordinary tab there */
           if (!isPrivateTabSupported()) {
             logger.warn('🧑‍🍳📃', '[ServiceWorker.ts]', '[openAIService]', 'Private tabs are unavailable; opening an ordinary tab instead');
-            await chrome.tabs.create({ url: summarizeUrl });
+            await holdInjection((await chrome.tabs.create({ url: summarizeUrl })).id);
             break;
           }
 
           const windows = await chrome.windows.getAll({ populate: true });
           const incognitoWindow = windows.find(w => w.incognito);
           if (incognitoWindow) {
-            await chrome.tabs.create({ windowId: incognitoWindow.id, url: summarizeUrl });
+            await holdInjection((await chrome.tabs.create({ windowId: incognitoWindow.id, url: summarizeUrl })).id);
           } else {
-            await chrome.windows.create({ url: summarizeUrl, incognito: true });
+            await holdInjection((await chrome.windows.create({ url: summarizeUrl, incognito: true }))?.tabs?.[0]?.id);
           }
           break;
 
@@ -383,6 +400,14 @@ class ServiceWorker {
       /** If the article ID is not found, return */
       if (!articleId) return;
 
+      /** Inject only into the tab openAIService opened for this article */
+      const pendingKey = getPendingInjectionKey(tabId);
+      const pendingArticleId: string | undefined = (await chrome.storage.session.get(pendingKey))[pendingKey];
+      if (pendingArticleId !== articleId) {
+        logger.debug('🧑‍🍳📃', '[ServiceWorker.ts]', '[executeInjection]', 'No injection pending for this tab:', tabId, articleId);
+        return;
+      }
+
       /** Get the article from the database */
       const article = await db.getArticleById(articleId);
       if (!article) return;
@@ -392,8 +417,13 @@ class ServiceWorker {
           action: MessageAction.INJECT_ARTICLE,
           payload: { tabId: tabId, tabUrl: tabUrl, article: article },
         })
-        .then(response => {
+        .then(async (response: MessageResponse | undefined) => {
           logger.debug('🧑‍🍳📃🔵', '[ServiceWorker.ts]', '[executeInjection]', 'response:', response);
+          /*
+           * Release the hold only once the article is in: the page left behind by a navigation in the
+           * same tab can answer first with a failure, and a failed injection may be retried by a reload
+           */
+          if (response?.success) await chrome.storage.session.remove(pendingKey);
         })
         .catch(error => {
           logger.warn('🧑‍🍳📃🔴', '[ServiceWorker.ts]', '[executeInjection]', 'Failed to send message to content script:', error);
