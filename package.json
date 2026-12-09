@@ -110,7 +110,8 @@
     "overrides": {
       "serialize-javascript": "^7.0.5",
       "basic-ftp": "^6.2.1",
-      "postcss-selector-parser": "^7.1.6"
+      "postcss-selector-parser": "^7.1.6",
+      "@typescript-eslint/typescript-estree>minimatch": "^11.0.8"
     },
     "auditConfig": {
       "ignoreGhsas": [
@@ -119,7 +120,8 @@
         "GHSA-vfj7-8cjw-p6xm",
         "GHSA-hp3w-g68c-fv3c",
         "GHSA-mrhx-c7xc-m3w5",
-        "GHSA-gcqx-w48m-w2h4"
+        "GHSA-gcqx-w48m-w2h4",
+        "GHSA-c6wh-w8c3-cv3g"
       ]
     }
   }
