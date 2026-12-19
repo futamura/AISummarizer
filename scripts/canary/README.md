@@ -33,8 +33,8 @@ Never commit or upload any of it.
 
 ## Setup
 
-1. Install the browser once: `pnpm exec playwright install chromium`
-2. Sign in: `pnpm canary:login` opens the profile with a tab per service, in the same Chromium started as a plain browser (Google refuses to sign in to a browser under automation, and Cloudflare challenges it). Sign in on each with the canary accounts, then quit the browser with Cmd+Q
+1. Have [mise](https://mise.jdx.dev) provide pnpm (`mise use -g pnpm`): the scheduled runs take it from there
+2. Sign in: `pnpm canary:login` installs the browser if it is missing, then opens the profile with a tab per service, in the same Chromium started as a plain browser (Google refuses to sign in to a browser under automation, and Cloudflare challenges it). Sign in on each with the canary accounts, then quit the browser with Cmd+Q
 3. Try a run: `pnpm canary:probe` (`--only=claude,x-post` for some pages, `--no-notify` to skip the notification)
 4. Schedule it: `scripts/canary/install-launchd.sh` runs it every day at 9:00 (`CANARY_HOUR` / `CANARY_MINUTE` to change it; `--uninstall` to remove it)
 
