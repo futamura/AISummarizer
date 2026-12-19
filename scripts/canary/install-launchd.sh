@@ -29,7 +29,9 @@ if [[ ! -d "$CANARY_REPO/.git" ]]; then
 fi
 # mise refuses to read an untrusted mise.toml, and launchd cannot answer its prompt
 "$MISE" trust --quiet "$CANARY_REPO/mise.toml"
-(cd "$CANARY_REPO" && git pull --ff-only --quiet && "$MISE" exec -- pnpm install --frozen-lockfile --prefer-offline --reporter=silent)
+# With the PATH launchd gives the job, so that a pnpm mise does not provide stops the install here rather
+# than every scheduled run
+(cd "$CANARY_REPO" && git pull --ff-only --quiet && PATH=/usr/bin:/bin:/usr/sbin:/sbin "$MISE" exec -- pnpm install --frozen-lockfile --prefer-offline --reporter=silent)
 install -m 700 "$REPO_DIR/scripts/canary/run.sh" "$CANARY_HOME/run.sh"
 
 cat > "$PLIST" <<EOF
